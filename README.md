@@ -6,16 +6,24 @@ Install from a checkout with pip (Poetry is not required to use the package):
 python -m pip install .
 ```
 
-Call the parser from Python; it prints diagnostics and returns `False` if a
-check fails:
+Call the parser from Python. Each enforcement returns a result dictionary
+without printing; callers can display it when needed:
 
 ```python
 from pathlib import Path
+from pprint import pprint
 
 from cudaLintRules import CudaTSParser
 
-valid = CudaTSParser().enforce_non_default_streams(Path("kernel.cu"))
+result = CudaTSParser().enforce_non_default_streams(Path("kernel.cu"))
+pprint(result, sort_dicts=False)
 ```
+
+Call each `enforce_*` method you want to run; they do not invoke one another.
+Results include the rule, file, requirement, `PASS`/`FAIL` status, checked
+construct count, and findings with codes, locations, source lines, and reasons.
+`complete` is `False` if parsing failed or preprocessor text could not be
+inspected; in that case, the findings may be incomplete.
 
 # Enforcements
 
@@ -41,7 +49,31 @@ In particular, `stream()` passes even if the function returns a null/default
 stream. A stream variable may also be null, and the check does not verify
 that related CUDA operations use the same stream.
 
+## No raw cudaMalloc/cudaFree outside containers
+
+`enforce_no_raw_cudamalloc_cudafree(path, approved_containers)` finds direct
+calls named `cudaMalloc*` or `cudaFree*`, including `cudaMallocAsync`,
+`cudaFreeAsync`, `cudaMallocPitch` (pitched 2D), and array variants. It rejects
+calls outside explicitly approved class/struct methods:
+
+```python
+parser = CudaTSParser()
+result = parser.enforce_no_raw_cudamalloc_cudafree(
+    Path("buffer.cuh"), {"ns::Buffer"}
+)
+```
+
+Namespaced containers must use qualified names such as `ns::Buffer`; omit
+template arguments. Only this enforcement's result contains the
+`approved_containers` field (an empty list if none were supplied).
+Tree-sitter finds calls by callee name and determines the
+surrounding class/struct from the syntax tree, including inline and qualified
+out-of-line methods. A class may share a file with unapproved code; only its
+own calls are allowed. This does not prove allocations are paired with frees,
+or resolve aliased function calls, wrappers, and macro expansions. Parse errors
+and call-looking allocation text in macros fail closed.
+
 The `.cu` fixtures in `tests/` include intentionally invalid examples. To run
 the parser-only tests from a checkout, install with `python -m pip install -e .`
-and run `python -m unittest discover -s tests -p 'test_*.py'`. They do not
-compile or execute CUDA code.
+and run `python -m unittest` from the repository root. They do not compile or
+execute CUDA code.
