@@ -661,3 +661,218 @@ class CudaTSParser:
             stack.extend(reversed(node.named_children))
 
         return self._report(enforcement, path, requirement, checked, findings)
+
+    # ------- Grid-stride index type enforcement -------
+
+    def _binary_operands(
+        self: CudaTSParser, node: Node | None, operator: str
+    ) -> tuple[Node, Node] | None:
+        """Get the operands of a binary expression with a given operator.
+
+        Parameters
+        ----------
+        node : Node or None
+            Expression to inspect.
+        operator : str
+            Required binary operator.
+
+        Returns
+        -------
+        tuple[Node, Node] or None
+            Left and right operands, or None if the operator does not match.
+        """
+        while node is not None and node.type == "parenthesized_expression":
+            node = node.named_children[0] if len(node.named_children) == 1 else None
+        if node is None or node.type != "binary_expression":
+            return None
+        if not any(child.type == operator for child in node.children):
+            return None
+        left = node.child_by_field_name("left")
+        right = node.child_by_field_name("right")
+        return (left, right) if left is not None and right is not None else None
+
+    def _cuda_axis(self: CudaTSParser, node: Node, source: bytes, name: bytes) -> str | None:
+        """Read an x, y, or z component of a CUDA launch-dimension builtin.
+
+        Parameters
+        ----------
+        node : Node
+            Field expression to inspect.
+        source : bytes
+            CUDA source containing the expression.
+        name : bytes
+            Expected builtin (for example, ``blockDim``).
+
+        Returns
+        -------
+        str or None
+            Axis name when the field matches the builtin.
+        """
+        while node.type == "parenthesized_expression" and len(node.named_children) == 1:
+            node = node.named_children[0]
+        if node.type != "field_expression":
+            return None
+        base = node.child_by_field_name("argument")
+        field = node.child_by_field_name("field")
+        if base is None or field is None or base.type != "identifier":
+            return None
+        if source[base.start_byte:base.end_byte] != name:
+            return None
+        axis = source[field.start_byte:field.end_byte]
+        return axis.decode("ascii") if axis in (b"x", b"y", b"z") else None
+
+    def _dimension_product(
+        self: CudaTSParser, node: Node | None, source: bytes, first: bytes, second: bytes
+    ) -> str | None:
+        """Recognize a product of two CUDA dimension fields on the same axis.
+
+        Parameters
+        ----------
+        node : Node or None
+            Product expression to inspect.
+        source : bytes
+            CUDA source containing the expression.
+        first : bytes
+            First builtin name.
+        second : bytes
+            Second builtin name.
+
+        Returns
+        -------
+        str or None
+            Shared axis of the product, independent of factor order.
+        """
+        parts = self._binary_operands(node, "*")
+        if parts is None:
+            return None
+        left, right = parts
+        for a, b in ((left, right), (right, left)):
+            axis = self._cuda_axis(a, source, first)
+            if axis is not None and axis == self._cuda_axis(b, source, second):
+                return axis
+        return None
+
+    def _grid_stride_loop(
+        self: CudaTSParser, node: Node, source: bytes
+    ) -> tuple[Node, Node, str] | None:
+        """Identify a canonical grid-stride for-loop and its declared index.
+
+        Parameters
+        ----------
+        node : Node
+            For-statement to inspect.
+        source : bytes
+            CUDA source containing the loop.
+
+        Returns
+        -------
+        tuple[Node, Node, str] or None
+            Index name, its declared type, and the matching x/y/z axis.
+        """
+        initializer = node.child_by_field_name("initializer")
+        if initializer is None or initializer.type != "declaration":
+            return None
+        declaration = initializer.child_by_field_name("declarator")
+        type_node = initializer.child_by_field_name("type")
+        if declaration is None or declaration.type != "init_declarator" or type_node is None:
+            return None
+        name = declaration.child_by_field_name("declarator")
+        if name is None or name.type != "identifier":
+            return None
+        index = source[name.start_byte:name.end_byte]
+        start = self._binary_operands(declaration.child_by_field_name("value"), "+")
+        if start is None:
+            return None
+        axis = None
+        for a, b in ((start[0], start[1]), (start[1], start[0])):
+            thread_axis = self._cuda_axis(a, source, b"threadIdx")
+            block_axis = self._dimension_product(b, source, b"blockIdx", b"blockDim")
+            if thread_axis is not None and thread_axis == block_axis:
+                axis = thread_axis
+                break
+        if axis is None:
+            return None
+
+        condition = node.child_by_field_name("condition")
+        comparison = self._binary_operands(condition, "<") or self._binary_operands(condition, "<=")
+        if comparison is None or source[comparison[0].start_byte:comparison[0].end_byte] != index:
+            return None
+        update = node.child_by_field_name("update")
+        if update is None or update.type != "assignment_expression":
+            return None
+        target = update.child_by_field_name("left")
+        if target is None or source[target.start_byte:target.end_byte] != index:
+            return None
+        stride = update.child_by_field_name("right")
+        if any(child.type == "=" for child in update.children):
+            addition = self._binary_operands(stride, "+")
+            if addition is None or source[addition[0].start_byte:addition[0].end_byte] != index:
+                return None
+            stride = addition[1]
+        elif not any(child.type == "+=" for child in update.children):
+            return None
+        if self._dimension_product(stride, source, b"blockDim", b"gridDim") != axis:
+            return None
+        return name, type_node, axis
+
+    def enforce_grid_stride_uses_int(self: CudaTSParser, path: Path) -> dict[str, object]:
+        """Require an explicit int index in recognized CUDA grid-stride loops.
+
+        Parameters
+        ----------
+        path : Path
+            CUDA source file to inspect.
+
+        Returns
+        -------
+        dict[str, object]
+            Self-contained syntax-only enforcement result.
+        """
+        enforcement = "enforce_grid_stride_uses_int"
+        requirement = "Canonical grid-stride for-loops must declare their index as int"
+        checked = {"grid_stride_loops": 0}
+        try:
+            source = path.read_bytes()
+        except OSError as exc:
+            return self._report(
+                enforcement, path, requirement, checked,
+                [self._finding("READ_ERROR", exc.strerror, None, None)],
+            )
+
+        root = self.parser.parse(source).root_node
+        findings = self._parse_findings(root, source)
+        stack = [root]
+        while stack:
+            node = stack.pop()
+            if node.type == "for_statement":
+                loop = self._grid_stride_loop(node, source)
+                if loop is not None:
+                    name, type_node, axis = loop
+                    checked["grid_stride_loops"] += 1
+                    declared = source[type_node.start_byte:type_node.end_byte]
+                    if declared != b"int":
+                        index = source[name.start_byte:name.end_byte].decode("utf-8", "replace")
+                        actual = declared.decode("utf-8", "replace")
+                        finding = self._finding(
+                            "GRID_STRIDE_INDEX_TYPE",
+                            f"grid-stride index {index} uses {actual}; require int",
+                            type_node, source,
+                        )
+                        finding["index"] = index
+                        finding["axis"] = axis
+                        findings.append(finding)
+            elif node.type == "preproc_arg":
+                text = source[node.start_byte:node.end_byte]
+                if (
+                    re.search(rb"\bfor\s*\(", text) is not None
+                    and b"gridDim" in text
+                    and b"blockDim" in text
+                ):
+                    findings.append(self._finding(
+                        "UNINSPECTED_PREPROCESSOR",
+                        "grid-stride syntax in preprocessor text is not inspected",
+                        node, source,
+                    ))
+            stack.extend(reversed(node.named_children))
+
+        return self._report(enforcement, path, requirement, checked, findings)

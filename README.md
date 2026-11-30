@@ -92,6 +92,29 @@ Tree-sitter identifies direct call expressions by their callee text. The rule
 does not resolve function aliases or wrappers, and it fails closed on parser
 errors and references to `cudaDeviceSynchronize` in preprocessor text.
 
+## [Performance] Grid-stride loops use int indices
+
+`enforce_grid_stride_uses_int(path)` requires an explicit `int` index in
+canonical CUDA grid-stride `for` loops. For example, the first loop passes
+and the second fails:
+
+```cuda
+for (int i = blockIdx.x * blockDim.x + threadIdx.x;
+     i < count; i += blockDim.x * gridDim.x) { /* ... */ }
+for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+     i < count; i += blockDim.x * gridDim.x) { /* ... */ }
+```
+
+The rule compares syntax nodes rather than loop variable names. It recognizes
+x, y, and z loops with the same-axis thread/block start, a `<` or `<=`
+condition, and an increment of `blockDim * gridDim` (either factor order,
+using `+=` or `i = i + ...`). `auto`, `size_t`, and other non-`int` types
+fail when this pattern is recognized. Indirect forms with precomputed thread
+indices or stride variables, and `while` loops, are not recognized. It does
+not prove that the iteration range fits in `int` or that the whole kernel
+is launch-size independent. Parse errors and grid-stride syntax inside
+preprocessor text fail closed.
+
 ## [Readability] Kernel variable name prefixes
 
 `enforce_kernel_variable_name_prefixes(path, smem_sources=None)` requires `d_`
