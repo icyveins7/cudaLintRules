@@ -1,0 +1,17 @@
+[project]
+name = "cudalintrules"
+version = "0.1.0"
+description = "Syntax-only CUDA lint rules"
+readme = "README.md"
+requires-python = ">=3.10,<4.0"
+dependencies = [
+    "tree-sitter (==0.26.1)",
+    "tree-sitter-cuda (==0.21.2)"
+]
+
+[tool.poetry]
+packages = [{include = "cudaLintRules", from = "src"}]
+
+[build-system]
+requires = ["poetry-core>=2.0.0,<3.0.0"]
+build-backend = "poetry.core.masonry.api"
