@@ -73,7 +73,7 @@ own calls are allowed. This does not prove allocations are paired with frees,
 or resolve aliased function calls, wrappers, and macro expansions. Parse errors
 and call-looking allocation text in macros fail closed.
 
-## [Safety] No device-wide synchronization
+## [Performance] No device-wide synchronization
 
 `enforce_no_device_synchronize(path)` rejects direct calls to
 `cudaDeviceSynchronize()`, including calls nested in an error-checking macro
@@ -84,6 +84,9 @@ invocation or qualified as `::cudaDeviceSynchronize()`. It does not reject
 cudaDeviceSynchronize();       // rejected: waits for the entire device
 cudaStreamSynchronize(stream); // accepted by this rule
 ```
+
+This is a performance/concurrency policy, not a memory-safety check: a
+device-wide wait can reduce host/device overlap.
 
 Tree-sitter identifies direct call expressions by their callee text. The rule
 does not resolve function aliases or wrappers, and it fails closed on parser
