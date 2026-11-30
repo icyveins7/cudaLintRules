@@ -89,7 +89,10 @@ class CudaTSParser:
         return None
 
     def enforce_non_default_streams(self: CudaTSParser, path: Path) -> bool:
-        """Require a non-default stream on every CUDA kernel launch in a file.
+        """Require explicit non-default-stream syntax on CUDA launches in a file.
+
+        This does not evaluate stream expressions: a call such as ``stream()``
+        passes even if it returns a null/default stream.
 
         Parameters
         ----------
@@ -99,7 +102,7 @@ class CudaTSParser:
         Returns
         -------
         bool
-            Whether parsing succeeded and no unsupported or invalid launches occurred.
+            Whether parsing succeeded and no unsupported or invalid launch syntax occurred.
         """
         try:
             source = path.read_bytes()

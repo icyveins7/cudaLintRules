@@ -1,21 +1,47 @@
 # CUDA lint rules
 
-Install dependencies and run the parser-only tests with Poetry:
+Install from a checkout with pip (Poetry is not required to use the package):
 
 ```bash
-poetry install
-poetry run python -m unittest discover -s tests -p 'test_*.py'
+python -m pip install .
 ```
 
-Run these commands from this repository's root. The tests import `CudaTSParser`
-from `cudaLintRules` and call `enforce_non_default_streams(path)` on the `.cu`
-fixtures in `tests/`; there is no CLI or build integration yet. This rule
-requires an explicit fourth argument on every
-`<<<grid, block, shared_bytes, stream>>>` launch and rejects literal default
-streams (`0`, `nullptr`, `NULL`, `cudaStreamLegacy`). It reports parser errors
-and launches inside preprocessor text (which Tree-sitter cannot inspect).
-It cannot prove a stream variable is non-null or that other CUDA operations
-use the same stream.
+Call the parser from Python; it prints diagnostics and returns `False` if a
+check fails:
 
-Some fixtures intentionally contain invalid code. Tests only parse them;
-they do not compile or execute CUDA code.
+```python
+from pathlib import Path
+
+from cudaLintRules import CudaTSParser
+
+valid = CudaTSParser().enforce_non_default_streams(Path("kernel.cu"))
+```
+
+# Enforcements
+
+## No default streams
+
+`enforce_non_default_streams(path)` requires a fourth launch argument for the
+stream and rejects obvious default-stream values (`0`, including parenthesized
+and suffixed zero literals, `nullptr`, `NULL`, and `cudaStreamLegacy`):
+
+```cuda
+kernel<<<grid, block, 0, stream>>>(args);   // accepted
+kernel<<<grid, block, 0, stream()>>>(args); // accepted; return value not checked
+kernel<<<grid, block>>>(args);              // rejected
+```
+
+Tree-sitter's CUDA grammar produces a `kernel_call_syntax` node for each parsed
+launch. The check counts its named launch arguments and inspects the fourth
+argument's source text; nested commas in expressions such as `dim3(2, 3)` do
+not split an argument. It also fails closed on parse errors and on `<<<` found
+in `preproc_arg` text, since macro bodies are not inspected as kernel calls.
+This is only a syntax check: it does not evaluate expressions or trace values.
+In particular, `stream()` passes even if the function returns a null/default
+stream. A stream variable may also be null, and the check does not verify
+that related CUDA operations use the same stream.
+
+The `.cu` fixtures in `tests/` include intentionally invalid examples. To run
+the parser-only tests from a checkout, install with `python -m pip install -e .`
+and run `python -m unittest discover -s tests -p 'test_*.py'`. They do not
+compile or execute CUDA code.

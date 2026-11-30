@@ -39,6 +39,13 @@ class CudaLaunchStreamTests(unittest.TestCase):
         self.assertTrue(valid, errors)
         self.assertIn("checked 2 kernel launches", output)
 
+    def test_stream_call_returning_zero_passes(self: CudaLaunchStreamTests) -> None:
+        """Accept a stream call despite its definition returning zero."""
+        valid, output, errors = self.run_lint("stream_call_returns_zero.cu")
+        self.assertTrue(valid, errors)
+        self.assertEqual(errors, "")
+        self.assertIn("checked 1 kernel launches", output)
+
     def test_missing_and_default_streams_fail(self: CudaLaunchStreamTests) -> None:
         """Reject omitted and literal default streams."""
         valid, output, errors = self.run_lint("invalid_streams.cu")
