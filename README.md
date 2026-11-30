@@ -27,7 +27,7 @@ inspected; in that case, the findings may be incomplete.
 
 # Enforcements
 
-## No default streams
+## [Safety] No default streams
 
 `enforce_non_default_streams(path)` requires a fourth launch argument for the
 stream and rejects obvious default-stream values (`0`, including parenthesized
@@ -49,7 +49,7 @@ In particular, `stream()` passes even if the function returns a null/default
 stream. A stream variable may also be null, and the check does not verify
 that related CUDA operations use the same stream.
 
-## No raw cudaMalloc/cudaFree outside containers
+## [Safety] No raw cudaMalloc/cudaFree outside containers
 
 `enforce_no_raw_cudamalloc_cudafree(path, approved_containers)` finds direct
 calls named `cudaMalloc*` or `cudaFree*`, including `cudaMallocAsync`,
@@ -72,6 +72,42 @@ out-of-line methods. A class may share a file with unapproved code; only its
 own calls are allowed. This does not prove allocations are paired with frees,
 or resolve aliased function calls, wrappers, and macro expansions. Parse errors
 and call-looking allocation text in macros fail closed.
+
+## [Readability] Kernel variable name prefixes
+
+`enforce_kernel_variable_name_prefixes(path, smem_sources=None)` requires `d_`
+on explicit pointer and array parameters of `__global__` functions. Within
+those kernels, it requires `s_` on `__shared__` arrays and local pointers
+directly initialized from them (including `&s_buf[10]` and pointer offsets).
+It also recognizes pointers initialized from a registered wrapper accessor:
+
+```cuda
+__global__ void kernel(int *d_out) {
+    extern __shared__ int s_buf[];
+    int *s_ptr = &s_buf[10];
+    SharedMemory<int> smem;
+    int *s_work = smem.getPointer();
+}
+```
+
+`SharedMemory.getPointer` is registered by default. This `SharedMemory` wrapper
+comes from NVIDIA CUDA Samples'
+[`simpleTemplates/sharedmem.cuh`](https://github.com/NVIDIA/cuda-samples/blob/master/Samples/0_Introduction/simpleTemplates/sharedmem.cuh),
+not from nvcc's standard headers. Add other types and their pointer-returning
+methods with `smem_sources`, using the base type name rather than a particular
+template instantiation:
+
+```python
+result = parser.enforce_kernel_variable_name_prefixes(
+    Path("kernel.cu"), smem_sources={"MyScratch": "data"}
+)
+```
+
+The result includes the effective `smem_sources` mapping. This is a naming
+convention, not proof that a parameter points to global memory or that an
+unregistered method returns shared memory. The rule follows simple local
+initializers, not arbitrary assignments, casts, aliases, or macro expansions.
+It fails closed on parse errors and `__shared__`/`__global__` in macro text.
 
 The `.cu` fixtures in `tests/` include intentionally invalid examples. To run
 the parser-only tests from a checkout, install with `python -m pip install -e .`

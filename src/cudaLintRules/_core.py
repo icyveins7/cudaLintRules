@@ -3,17 +3,11 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from pathlib import Path
 
 import tree_sitter_cuda
 from tree_sitter import Language, Node, Parser
-
-
-DEFAULT_STREAMS = {b"nullptr", b"NULL", b"cudaStreamLegacy"}
-ZERO_LITERAL = re.compile(rb"(?:0+|0[xX]0+|0[bB]0+)[uUlL]*")
-RAW_ALLOC = re.compile(rb"(?:::)?cuda(?:Malloc|Free)[A-Za-z0-9_]*")
-MACRO_ALLOC = re.compile(rb"\bcuda(?:Malloc|Free)[A-Za-z0-9_]*\b")
 
 
 class CudaTSParser:
@@ -25,6 +19,8 @@ class CudaTSParser:
     def __init__(self: CudaTSParser) -> None:
         """Initialize the CUDA language parser."""
         self.parser = Parser(Language(tree_sitter_cuda.language()))
+
+    # ------- Shared diagnostics and results (all enforcements) -------
 
     def _finding(
         self: CudaTSParser, code: str, message: str, node: Node | None, source: bytes | None
@@ -96,6 +92,7 @@ class CudaTSParser:
         self: CudaTSParser, enforcement: str, path: Path, requirement: str,
         checked: dict[str, int], findings: list[dict[str, object]],
         approved_containers: Collection[str] | None = None,
+        smem_sources: Mapping[str, str] | None = None,
     ) -> dict[str, object]:
         """Build one self-contained enforcement result.
 
@@ -113,6 +110,8 @@ class CudaTSParser:
             Violations and analysis errors.
         approved_containers : Collection[str] or None
             Scope allowlist for allocation rules, omitted for other rules.
+        smem_sources : Mapping[str, str] or None
+            Shared-memory wrapper accessors, omitted for other rules.
 
         Returns
         -------
@@ -126,6 +125,8 @@ class CudaTSParser:
         }
         if approved_containers is not None:
             result["approved_containers"] = sorted(set(approved_containers))
+        if smem_sources is not None:
+            result["smem_sources"] = dict(sorted(smem_sources.items()))
         result.update({
             "status": "FAIL" if findings else "PASS",
             "complete": not any(
@@ -137,6 +138,8 @@ class CudaTSParser:
             "findings": findings,
         })
         return result
+
+    # ------- Non-default stream enforcement -------
 
     def _is_default_stream(self: CudaTSParser, node: Node, source: bytes) -> bool:
         """Identify an obvious default-stream expression.
@@ -156,8 +159,9 @@ class CudaTSParser:
         while node.type == "parenthesized_expression" and len(node.named_children) == 1:
             node = node.named_children[0]
         text = source[node.start_byte:node.end_byte]
-        return text in DEFAULT_STREAMS or (
-            node.type == "number_literal" and ZERO_LITERAL.fullmatch(text) is not None
+        return text in {b"nullptr", b"NULL", b"cudaStreamLegacy"} or (
+            node.type == "number_literal"
+            and re.fullmatch(rb"(?:0+|0[xX]0+|0[bB]0+)[uUlL]*", text) is not None
         )
 
     def _launch_diagnostic(self: CudaTSParser, node: Node, source: bytes) -> str | None:
@@ -251,6 +255,8 @@ class CudaTSParser:
             enforcement, path, requirement, {"kernel_launches": launches}, findings,
         )
 
+    # ------- Qualified names (allocation and kernel naming) -------
+
     def _name_parts(self: CudaTSParser, node: Node | None, source: bytes) -> list[str]:
         """Get qualified name components without template arguments.
 
@@ -277,6 +283,8 @@ class CudaTSParser:
             return self._name_parts(node.child_by_field_name("name"), source)
         text = source[node.start_byte:node.end_byte].decode("utf-8", errors="replace")
         return [part.strip() for part in text.split("::")]
+
+    # ------- Raw cudaMalloc/cudaFree enforcement -------
 
     def _container_scope(self: CudaTSParser, node: Node, source: bytes) -> str | None:
         """Find the lexical or qualified class/struct owning a call.
@@ -356,6 +364,8 @@ class CudaTSParser:
         enforcement = "enforce_no_raw_cudamalloc_cudafree"
         requirement = "Direct cudaMalloc*/cudaFree* calls belong only in approved container scopes"
         approved = set(approved_containers)
+        raw_alloc = re.compile(rb"(?:::)?cuda(?:Malloc|Free)[A-Za-z0-9_]*")
+        macro_alloc = re.compile(rb"\bcuda(?:Malloc|Free)[A-Za-z0-9_]*\b")
         try:
             source = path.read_bytes()
         except OSError as exc:
@@ -374,7 +384,7 @@ class CudaTSParser:
                 callee = node.child_by_field_name("function")
                 if callee is not None:
                     name = source[callee.start_byte:callee.end_byte]
-                    if RAW_ALLOC.fullmatch(name):
+                    if raw_alloc.fullmatch(name):
                         calls += 1
                         scope = self._container_scope(node, source)
                         if scope not in approved:
@@ -386,7 +396,7 @@ class CudaTSParser:
                             finding["api"] = call
                             finding["scope"] = scope
                             findings.append(finding)
-            elif node.type == "preproc_arg" and MACRO_ALLOC.search(
+            elif node.type == "preproc_arg" and macro_alloc.search(
                 source[node.start_byte:node.end_byte]
             ):
                 findings.append(
@@ -400,4 +410,199 @@ class CudaTSParser:
 
         return self._report(
             enforcement, path, requirement, {"cuda_alloc_free_calls": calls}, findings, approved,
+        )
+
+    # ------- Kernel variable name prefix enforcement -------
+
+    def _declarator_name(self: CudaTSParser, node: Node | None) -> Node | None:
+        """Find the identifier inside a pointer, array, or initializer declarator.
+
+        Parameters
+        ----------
+        node : Node or None
+            Declarator to inspect.
+
+        Returns
+        -------
+        Node or None
+            Name node, if the declarator names a variable.
+        """
+        while node is not None and node.type != "identifier":
+            node = node.child_by_field_name("declarator")
+        return node
+
+    def _shared_initializer(
+        self: CudaTSParser, node: Node | None, source: bytes,
+        shared: set[str], wrappers: dict[str, str],
+    ) -> bool:
+        """Recognize simple expressions yielding a shared-memory pointer.
+
+        Parameters
+        ----------
+        node : Node or None
+            Pointer initializer to inspect.
+        source : bytes
+            CUDA source containing the initializer.
+        shared : set[str]
+            Known shared arrays and locally derived pointers.
+        wrappers : dict[str, str]
+            Local wrapper variable names and their registered accessor names.
+
+        Returns
+        -------
+        bool
+            Whether the expression directly derives from a known shared source.
+        """
+        if node is None:
+            return False
+        if node.type == "identifier":
+            return source[node.start_byte:node.end_byte].decode("utf-8", "replace") in shared
+        if node.type == "parenthesized_expression" and len(node.named_children) == 1:
+            return self._shared_initializer(node.named_children[0], source, shared, wrappers)
+        if node.type == "pointer_expression":
+            operand = node.child_by_field_name("argument")
+            if source[node.start_byte:node.start_byte + 1] == b"&" and operand is not None:
+                if operand.type == "subscript_expression":
+                    operand = operand.child_by_field_name("argument")
+                return self._shared_initializer(operand, source, shared, wrappers)
+        if node.type == "binary_expression" and any(
+            child.type in ("+", "-") for child in node.children
+        ):
+            return self._shared_initializer(
+                node.child_by_field_name("left"), source, shared, wrappers
+            ) or self._shared_initializer(
+                node.child_by_field_name("right"), source, shared, wrappers
+            )
+        if node.type == "call_expression":
+            function = node.child_by_field_name("function")
+            if function is not None and function.type == "field_expression":
+                receiver = function.child_by_field_name("argument")
+                method = function.child_by_field_name("field")
+                if receiver is not None and receiver.type == "identifier" and method is not None:
+                    name = source[receiver.start_byte:receiver.end_byte].decode("utf-8", "replace")
+                    accessor = source[method.start_byte:method.end_byte].decode("utf-8", "replace")
+                    return wrappers.get(name) == accessor
+        return False
+
+    def enforce_kernel_variable_name_prefixes(
+        self: CudaTSParser, path: Path, smem_sources: Mapping[str, str] | None = None
+    ) -> dict[str, object]:
+        """Require device `d_` and shared `s_` pointer naming in CUDA kernels.
+
+        Parameters
+        ----------
+        path : Path
+            CUDA source file to inspect.
+        smem_sources : Mapping[str, str] or None
+            Additional wrapper type names mapped to shared-pointer accessor
+            methods. ``SharedMemory.getPointer`` is always recognized.
+
+        Returns
+        -------
+        dict[str, object]
+            Self-contained syntax-only enforcement result.
+        """
+        enforcement = "enforce_kernel_variable_name_prefixes"
+        requirement = (
+            "Kernel pointer parameters need d_; shared arrays and pointers derived "
+            "from shared storage need s_"
+        )
+        sources = {**(smem_sources or {}), "SharedMemory": "getPointer"}
+        checked = {"kernel_pointer_parameters": 0, "shared_arrays": 0, "shared_pointers": 0}
+        try:
+            source = path.read_bytes()
+        except OSError as exc:
+            return self._report(
+                enforcement, path, requirement, checked,
+                [self._finding("READ_ERROR", exc.strerror, None, None)],
+                smem_sources=sources,
+            )
+
+        root = self.parser.parse(source).root_node
+        findings = self._parse_findings(root, source)
+        stack = [root]
+        while stack:
+            node = stack.pop()
+            if node.type == "preproc_arg" and any(
+                token in source[node.start_byte:node.end_byte]
+                for token in (b"__global__", b"__shared__")
+            ):
+                findings.append(self._finding(
+                    "UNINSPECTED_PREPROCESSOR",
+                    "kernel or shared declaration in preprocessor text is not inspected",
+                    node, source,
+                ))
+            if node.type == "function_definition" and any(
+                child.type == "__global__" for child in node.children
+            ):
+                declarator = node.child_by_field_name("declarator")
+                while declarator is not None and declarator.type != "function_declarator":
+                    declarator = declarator.child_by_field_name("declarator")
+                parameters = declarator.child_by_field_name("parameters") if declarator else None
+                if parameters is not None:
+                    for parameter in parameters.named_children:
+                        decl = parameter.child_by_field_name("declarator")
+                        if decl is None or decl.type not in ("pointer_declarator", "array_declarator"):
+                            continue
+                        name = self._declarator_name(decl)
+                        if name is None:
+                            continue
+                        checked["kernel_pointer_parameters"] += 1
+                        text = source[name.start_byte:name.end_byte].decode("utf-8", "replace")
+                        if not text.startswith("d_"):
+                            findings.append(self._finding(
+                                "DEVICE_POINTER_NAME", f"kernel pointer parameter {text} needs d_",
+                                name, source,
+                            ))
+
+                shared: set[str] = set()
+                wrappers: dict[str, str] = {}
+                body = node.child_by_field_name("body")
+                pending = [body] if body is not None else []
+                while pending:
+                    item = pending.pop()
+                    if item.type == "declaration":
+                        is_shared = any(
+                            child.type == "type_qualifier"
+                            and source[child.start_byte:child.end_byte] == b"__shared__"
+                            for child in item.named_children
+                        )
+                        type_node = item.child_by_field_name("type")
+                        type_name = "::".join(self._name_parts(type_node, source))
+                        for decl in item.named_children:
+                            if decl.type not in (
+                                "identifier", "array_declarator", "pointer_declarator",
+                                "init_declarator",
+                            ):
+                                continue
+                            variable = decl.child_by_field_name("declarator") if decl.type == "init_declarator" else decl
+                            name = self._declarator_name(variable)
+                            if name is None:
+                                continue
+                            text = source[name.start_byte:name.end_byte].decode("utf-8", "replace")
+                            if is_shared and variable.type == "array_declarator":
+                                checked["shared_arrays"] += 1
+                                shared.add(text)
+                                if not text.startswith("s_"):
+                                    findings.append(self._finding(
+                                        "SHARED_ARRAY_NAME", f"shared array {text} needs s_",
+                                        name, source,
+                                    ))
+                            elif variable.type == "identifier" and type_name in sources:
+                                wrappers[text] = sources[type_name]
+                            elif variable.type == "pointer_declarator" and self._shared_initializer(
+                                decl.child_by_field_name("value"), source, shared, wrappers
+                            ):
+                                checked["shared_pointers"] += 1
+                                shared.add(text)
+                                if not text.startswith("s_"):
+                                    findings.append(self._finding(
+                                        "SHARED_POINTER_NAME", f"shared pointer {text} needs s_",
+                                        name, source,
+                                    ))
+                    pending.extend(reversed(item.named_children))
+            stack.extend(reversed(node.named_children))
+
+        return self._report(
+            enforcement, path, requirement, checked, findings, smem_sources=sources,
         )
