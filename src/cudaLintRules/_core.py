@@ -606,3 +606,58 @@ class CudaTSParser:
         return self._report(
             enforcement, path, requirement, checked, findings, smem_sources=sources,
         )
+
+    # ------- No device-wide synchronization enforcement -------
+
+    def enforce_no_device_synchronize(self: CudaTSParser, path: Path) -> dict[str, object]:
+        """Reject direct CUDA device-wide synchronization calls.
+
+        Parameters
+        ----------
+        path : Path
+            CUDA source file to inspect.
+
+        Returns
+        -------
+        dict[str, object]
+            Self-contained syntax-only enforcement result.
+        """
+        enforcement = "enforce_no_device_synchronize"
+        requirement = "Do not call cudaDeviceSynchronize (device-wide synchronization)"
+        checked = {"device_synchronize_calls": 0}
+        try:
+            source = path.read_bytes()
+        except OSError as exc:
+            return self._report(
+                enforcement, path, requirement, checked,
+                [self._finding("READ_ERROR", exc.strerror, None, None)],
+            )
+
+        root = self.parser.parse(source).root_node
+        findings = self._parse_findings(root, source)
+        stack = [root]
+        while stack:
+            node = stack.pop()
+            if node.type == "call_expression":
+                callee = node.child_by_field_name("function")
+                if callee is not None and source[callee.start_byte:callee.end_byte] in (
+                    b"cudaDeviceSynchronize", b"::cudaDeviceSynchronize",
+                ):
+                    checked["device_synchronize_calls"] += 1
+                    finding = self._finding(
+                        "DEVICE_SYNCHRONIZE",
+                        "cudaDeviceSynchronize is not allowed", node, source,
+                    )
+                    finding["api"] = "cudaDeviceSynchronize"
+                    findings.append(finding)
+            elif node.type == "preproc_arg" and b"cudaDeviceSynchronize" in source[
+                node.start_byte:node.end_byte
+            ]:
+                findings.append(self._finding(
+                    "UNINSPECTED_PREPROCESSOR",
+                    "cudaDeviceSynchronize in preprocessor text is not inspected",
+                    node, source,
+                ))
+            stack.extend(reversed(node.named_children))
+
+        return self._report(enforcement, path, requirement, checked, findings)
